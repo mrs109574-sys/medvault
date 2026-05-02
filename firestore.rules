@@ -1,0 +1,92 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isPatient(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.role == 'patient';
+    }
+
+    function isDoctor(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.role == 'doctor';
+    }
+
+    function isSharingEnabled(patientId) {
+       return get(/databases/$(database)/documents/users/$(patientId)).data.sharingEnabled == true;
+    }
+
+    // User Profiles
+    match /users/{userId} {
+      allow get: if isSignedIn() && (isOwner(userId) || isDoctor(request.auth.uid));
+      allow list: if false; // Profiles are not listable for privacy
+
+      function isValidUser(data) {
+        return data.size() >= 4 &&
+               data.uid == request.auth.uid &&
+               data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
+               data.email is string && data.email.size() > 5 &&
+               data.role in ['patient', 'doctor'];
+      }
+
+      allow create: if isSignedIn() && isOwner(userId) && isValidUser(incoming());
+      
+      allow update: if isSignedIn() && isOwner(userId) && isValidUser(incoming()) && (
+        // Prevent role change
+        incoming().role == existing().role &&
+        // General updates (sharing toggle, onboarding info)
+        incoming().diff(existing()).affectedKeys().hasAny(['name', 'sharingEnabled', 'age', 'gender', 'bloodGroup', 'address', 'degree', 'onboarded'])
+      );
+    }
+
+    // Medical Records
+    match /records/{recordId} {
+      // Patients can list their own records
+      // Doctors can list records of a patient if sharing is enabled
+      allow list: if isSignedIn() && (
+        (resource.data.patientId == request.auth.uid) ||
+        (isDoctor(request.auth.uid) && isSharingEnabled(resource.data.patientId))
+      );
+
+      allow get: if isSignedIn() && (
+        (resource.data.patientId == request.auth.uid) ||
+        (isDoctor(request.auth.uid) && isSharingEnabled(resource.data.patientId))
+      );
+
+      function isValidRecord(data) {
+        return data.keys().hasAll(['patientId', 'fileURL', 'type', 'createdAt']) &&
+               data.patientId == request.auth.uid &&
+               data.fileURL is string && data.fileURL.size() < 1000 &&
+               data.type in ['prescription', 'report'] &&
+               data.createdAt == request.time;
+      }
+
+      allow create: if isSignedIn() && isPatient(request.auth.uid) && isValidRecord(incoming());
+      allow update, delete: if false; // Records are immutable for audit trails
+    }
+  }
+}
